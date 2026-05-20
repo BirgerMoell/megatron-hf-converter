@@ -22,6 +22,7 @@ HuggingFace  ──────────────────►  Megatron
 - [Architecture savers](#architecture-savers)
 - [Running tests](#running-tests)
 - [Troubleshooting](#troubleshooting)
+- [LUMI supercomputer](#lumi-supercomputer)
 
 ---
 
@@ -38,10 +39,15 @@ HuggingFace  ──────────────────►  Megatron
 | Replace tokenizer in an exported HF model | `patch_tokenizer.py` |
 | Create a dummy HF model from a config (for Bridge export) | `create_dummy_model.py` |
 
+| Convert MCore checkpoint → HF on LUMI (TP>1, PP>1, PyTorch 2.6) | `lumi/convert_mcore_to_hf.sbatch` + `lumi/patch_loader_mcore.py` |
+
 The **Bridge path** (`hf_to_megatron.sh`, `megatron_to_hf.sh`) handles more architectures
 and parallelism configurations. The **no-Bridge path** (`megatron_to_hf_no_bridge.sh`)
 uses Megatron-LM's native converter with pluggable architecture savers — useful when
 Megatron-Bridge is unavailable or when you want fine-grained control over the weight mapping.
+The **LUMI path** (`lumi/`) is the no-Bridge path hardened for the LUMI ROCm container,
+which requires three patches to `loader_mcore.py` to handle TP>1/PP>1 checkpoints and
+PyTorch 2.6's stricter pickle behaviour.
 
 ---
 
@@ -455,3 +461,32 @@ Setting these avoids having to pass `--bridge-root` / `--megatron-lm` on every c
 export BRIDGE_ROOT=/path/to/Megatron-Bridge
 export MEGATRON_LM=/path/to/Megatron-LM
 ```
+
+---
+
+## LUMI supercomputer
+
+Converting MCore checkpoints trained with TP>1/PP>1 on LUMI requires three patches to
+`loader_mcore.py` that are not needed on standard setups. See **[lumi/LUMI.md](lumi/LUMI.md)**
+for the full guide.
+
+**Quick start:**
+
+```bash
+# 1. Apply patches to your Megatron-LM checkout (one-time, idempotent)
+python3 lumi/patch_loader_mcore.py /path/to/Megatron-LM
+
+# 2. Edit paths in the SLURM script and submit
+cp lumi/convert_mcore_to_hf.sbatch my_job.sbatch
+# edit MEGATRON_DIR, CKPT_DIR, TOKENIZER_DIR, OUTPUT_DIR, ITER_NUM
+sbatch my_job.sbatch
+```
+
+The three patches fix:
+1. **PP>1 path construction** — `loader_mcore.py` doesn't read `pipeline_model_parallel_size`
+   from the checkpoint without `--use-mp-args-from-checkpoint-args`, causing it to look for
+   `mp_rank_00/` instead of `mp_rank_00_000/`
+2. **TransformerEngine EOFError** — non-FP8 training saves a zero-byte `extra_state` that
+   `pickle.loads` rejects; the patch skips empty blobs
+3. **final_layernorm key mismatch** — `strict=False` lets the last PP stage load despite
+   an unexpected `_extra_state` key on the final layer norm
